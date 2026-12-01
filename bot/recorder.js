@@ -14,6 +14,20 @@ async function waitVisible(locator, timeoutMs = 4000) {
   }
 }
 
+async function isOnScreenInput(locator, timeoutMs = 2000) {
+  if (!(await waitVisible(locator, timeoutMs))) return false;
+  try {
+    const el = locator.first();
+    const cls = (await el.getAttribute('class')) || '';
+    const ariaHidden = (await el.getAttribute('aria-hidden')) || '';
+    if (cls.includes('moveOffScreen') || ariaHidden === 'true') return false;
+    const box = await el.boundingBox();
+    return !!(box && box.width > 20 && box.height > 10 && box.x >= 0 && box.y >= 0);
+  } catch (_) {
+    return false;
+  }
+}
+
 function runFfmpeg(args) {
   return new Promise((resolve, reject) => {
     const proc = spawn('ffmpeg', args, { stdio: ['ignore', 'pipe', 'pipe'] });
@@ -366,17 +380,7 @@ async function recordClass(url, outputPath, cookies, options = {}) {
           continue;
         }
 
-        // 2. Handle Email if asked
-        const emailInput = page.locator('input[type="email"], input[name="loginfmt"], #i0116').first();
-        if (options.creds && options.creds.email && await waitVisible(emailInput, 2000)) {
-          console.log('[DEBUG] Email requested, filling...');
-          await emailInput.fill(options.creds.email);
-          await page.locator('input[type="submit"], button[type="submit"], #idSIButton9, button:has-text("Next")').first().click({ force: true });
-          await page.waitForTimeout(2500);
-          continue;
-        }
-
-        // 3. Handle "Use your password" bypass button if Microsoft prefers passkey/app/code
+        // 2. Handle "Use your password" bypass button if Microsoft prefers passkey/app/code
         const bypassBtn = page.locator('#idA_PWD_SwitchToPassword, #idA_PWD_SwitchToCredPicker, button:has-text("Use your password"), a:has-text("Use your password"), span:has-text("Use your password")').first();
         if (await waitVisible(bypassBtn, 1500)) {
           console.log('[DEBUG] Found "Use your password" bypass button, clicking...');
@@ -385,9 +389,9 @@ async function recordClass(url, outputPath, cookies, options = {}) {
           continue;
         }
 
-        // 4. Handle Password input (wait properly up to 5s for SPA animation)
+        // 3. Handle Password input FIRST (before email, because Microsoft keeps hidden loginfmt in DOM on password screen)
         const passInput = page.locator('#passwordEntry, input[type="password"], input[name="passwd"], #i0118').first();
-        if (options.creds && options.creds.password && await waitVisible(passInput, 5000)) {
+        if (options.creds && options.creds.password && await isOnScreenInput(passInput, 4000)) {
           if (passwordAttempted) {
             console.log('[DEBUG] Still on password field after submitting once — waiting briefly for redirect or error...');
             await page.waitForTimeout(3000);
@@ -405,6 +409,16 @@ async function recordClass(url, outputPath, cookies, options = {}) {
             await passInput.press('Enter');
           }
           await page.waitForTimeout(3500);
+          continue;
+        }
+
+        // 4. Handle Email ONLY if truly on Email screen and NOT on password/KMSI screen
+        const emailInput = page.locator('input[type="email"], input[name="loginfmt"], #i0116').first();
+        if (options.creds && options.creds.email && !bodyLower.includes('enter password') && !bodyLower.includes('stay signed in') && await isOnScreenInput(emailInput, 1500)) {
+          console.log('[DEBUG] Email requested, filling...');
+          await emailInput.fill(options.creds.email);
+          await page.locator('input[type="submit"], button[type="submit"], #idSIButton9, button:has-text("Next")').first().click({ force: true });
+          await page.waitForTimeout(2500);
           continue;
         }
 
