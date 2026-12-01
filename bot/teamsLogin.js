@@ -96,6 +96,16 @@ async function doTeamsLogin(db) {
             throw new Error("Password field not found. Check dashboard for screenshot of what Microsoft is asking.");
         }
 
+        // Check if password was explicitly rejected
+        const pwdErr = page.locator('#passwordError, #usernameError').first();
+        try {
+            await pwdErr.waitFor({ state: 'visible', timeout: 1500 });
+            const errTxt = (await pwdErr.innerText()).trim();
+            if (errTxt) throw new Error(`Microsoft login rejected credentials: ${errTxt}`);
+        } catch (err) {
+            if (err.message && err.message.startsWith('Microsoft login rejected')) throw err;
+        }
+
         // Check for MFA screen (e.g. Authenticator App prompt)
         console.log("Checking for MFA...");
         try {
@@ -113,15 +123,27 @@ async function doTeamsLogin(db) {
             console.log("No MFA prompt or it auto-progressed.");
         }
 
+        // Handle "Let's keep your account secure" / mysignins.microsoft.com/register if Microsoft interrupts
+        for (let step = 0; step < 3; step++) {
+            try {
+                const askLater = page.locator('#btnAskLater, a:has-text("Ask later"), button:has-text("Ask later"), a:has-text("Skip"), button:has-text("Skip")').first();
+                await askLater.waitFor({ state: 'visible', timeout: 2500 });
+                console.log("Found 'Ask later / Skip' security setup prompt! Clicking...");
+                await askLater.click({ force: true });
+                await page.waitForTimeout(3000);
+            } catch (_) {
+                break;
+            }
+        }
+
         // 'Stay signed in?' prompt - CLICK YES TO GET PERSISTENT REFRESH COOKIES!
         try {
             console.log("Checking for 'Stay signed in?' prompt...");
             const staySignedBtn = page.locator('#idSIButton9, input[value="Yes"], button:has-text("Yes"), input[type="submit"][value="Yes"]').first();
-            if (await staySignedBtn.isVisible({ timeout: 5000 })) {
-                console.log("Clicking 'Yes' on Stay signed in prompt to get persistent auth cookies...");
-                await staySignedBtn.click({ force: true });
-                await page.waitForTimeout(5000);
-            }
+            await staySignedBtn.waitFor({ state: 'visible', timeout: 5000 });
+            console.log("Clicking 'Yes' on Stay signed in prompt to get persistent auth cookies...");
+            await staySignedBtn.click({ force: true });
+            await page.waitForTimeout(5000);
         } catch(e) {}
 
         // Wait for login redirection to finish (wait until URL leaves login.live.com / login.microsoftonline.com)
@@ -130,6 +152,17 @@ async function doTeamsLogin(db) {
             await page.waitForURL(url => !url.href.includes('login.live.com') && !url.href.includes('login.microsoftonline.com'), { timeout: 15000 });
         } catch(e) {
             console.log("Redirect wait note (continuing):", e.message);
+        }
+
+        // Handle delayed "Ask later" if redirect went to mysignins.microsoft.com/register
+        if (page.url().includes('mysignins.microsoft.com')) {
+            try {
+                const askLater = page.locator('#btnAskLater, a:has-text("Ask later"), button:has-text("Ask later"), a:has-text("Skip"), button:has-text("Skip")').first();
+                await askLater.waitFor({ state: 'visible', timeout: 3000 });
+                console.log("Dismissing mysignins setup prompt...");
+                await askLater.click({ force: true });
+                await page.waitForTimeout(3000);
+            } catch (_) {}
         }
 
         // Wait for Teams web app to finish initializing
@@ -146,8 +179,9 @@ async function doTeamsLogin(db) {
 
         console.log("Validating successful login...");
         // Ensure we are not still on the login page
-        const isStillLogin = await page.locator('input[type="email"]').isVisible().catch(()=>false);
-        if (isStillLogin) throw new Error("Stuck on email page. Incorrect email?");
+        const isStillEmail = await page.locator('input[type="email"]').isVisible().catch(()=>false);
+        const isStillPwd = await page.locator('input[type="password"], #passwordEntry').isVisible().catch(()=>false);
+        if (isStillEmail || isStillPwd) throw new Error("Login did not complete (stuck on Microsoft sign-in prompt).");
         
         console.log("Login seems successful, extracting cookies and storage state...");
         const cookies = await context.cookies();

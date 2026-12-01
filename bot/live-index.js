@@ -281,9 +281,9 @@ async function processItem(item) {
     if (!skipRecording) {
       await ref.update({ status: 'OPENING_RECORDING', updatedAt: Date.now() });
       const cookies = await getCookies(item.accountId);
-      const target = item.accountId || 'teams_creds';
+      const target = item.accountId && item.accountId !== 'default' ? item.accountId : 'teams_creds';
       const credsSnap = await db.ref('config/' + target).once('value');
-      const creds = credsSnap.val();
+      const creds = credsSnap.val() ? { ...credsSnap.val(), name: target } : null;
 
       await ref.update({ status: 'RECORDING', updatedAt: Date.now() });
       result = await recordLiveClass(item.url, outputPath, cookies, { 
@@ -301,7 +301,6 @@ async function processItem(item) {
         },
         onAuthError: async (b64Image) => {
           await db.ref('state/mfa_screenshot').set(b64Image);
-          await db.ref('state/login_status').set('WAITING_FOR_MFA');
         }
       });
 

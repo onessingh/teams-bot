@@ -286,9 +286,19 @@ async function processItem(item) {
       maxMs: item.maxMs || MAX_MS,
       resumeTime: item.resumeTime || 0,
       creds: creds,
+      storageState: creds ? creds.storageState : null,
+      onSessionRefreshed: async ({ cookies: freshCookies, storageState: freshStorage }) => {
+        if (Array.isArray(freshCookies) && freshCookies.length) {
+          await db.ref(`config/${targetKey}`).update({
+            cookies: freshCookies,
+            storageState: freshStorage || null,
+            updatedAt: Date.now()
+          });
+          console.log(`[Session] Refreshed ${freshCookies.length} cookies saved for '${targetKey}'`);
+        }
+      },
       onAuthError: async (b64Image) => {
         await db.ref('state/mfa_screenshot').set(b64Image);
-        await db.ref('state/login_status').set('WAITING_FOR_MFA');
       }
     });
 

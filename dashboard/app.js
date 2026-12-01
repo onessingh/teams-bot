@@ -314,14 +314,33 @@ startLoginBtn.addEventListener('click', async () => {
 
 
 
+let connectedAccountsCount = 0;
+
+function renderTeamsStatusBadge(loginStatus) {
+    if (!teamsStatus) return;
+    if (loginStatus === "IN_PROGRESS" || loginStatus === "REQUESTED") {
+        teamsStatus.innerHTML = "Teams: <span class='text-blue-600'>⏳ Logging in...</span>";
+        teamsStatus.className = "px-3 py-1 rounded-full text-xs font-bold bg-blue-50 border border-blue-200 text-blue-700";
+    } else if (connectedAccountsCount > 0 || loginStatus === "SUCCESS") {
+        const countLabel = connectedAccountsCount > 0 ? ` (${connectedAccountsCount} acc)` : '';
+        teamsStatus.innerHTML = `Teams: <span class='text-green-600'>🟢 Connected${countLabel}</span>`;
+        teamsStatus.className = "px-3 py-1 rounded-full text-xs font-bold bg-green-50 border border-green-200 text-green-700";
+    } else {
+        teamsStatus.innerHTML = "Teams: ❌ Expired";
+        teamsStatus.className = "px-3 py-1 rounded-full text-xs font-semibold bg-gray-100 text-gray-600 border border-gray-200";
+    }
+}
+
+let latestLoginStatus = null;
+
 // Listen to MFA / Login Status
 onValue(ref(db, 'state'), (snapshot) => {
     const state = snapshot.val();
     if(!state) return;
+    latestLoginStatus = state.login_status || null;
+    renderTeamsStatusBadge(latestLoginStatus);
     
     if (state.login_status === "SUCCESS") {
-        teamsStatus.innerHTML = "Teams: <span class='text-green-500'>🟢 Connected</span>";
-        teamsStatus.className = "px-3 py-1 rounded-full text-xs font-bold bg-green-50 border border-green-200 text-green-700";
         if(loginModal.classList.contains('active')) {
             mfaStatusText.textContent = "✅ Login Successful! Cookies saved.";
             mfaStatusText.className = "text-sm font-bold text-green-600 mb-3";
@@ -769,13 +788,22 @@ onValue(ref(db, 'config'), (snap) => {
     if (config) {
         let optionsHtml = '';
         let savedHtml = '';
+        let activeAccCount = 0;
         Object.keys(config).forEach(k => {
             if (config[k] && config[k].email) {
+                const hasCookies = Array.isArray(config[k].cookies) && config[k].cookies.length > 0;
+                if (hasCookies) activeAccCount++;
+                const sessionPill = hasCookies
+                    ? `<span class="text-[10px] font-bold text-emerald-700 bg-emerald-50 border border-emerald-200 px-1.5 py-0.5 rounded">🟢 Ready</span>`
+                    : `<span class="text-[10px] font-bold text-amber-700 bg-amber-50 border border-amber-200 px-1.5 py-0.5 rounded">⚠️ Needs Login</span>`;
                 optionsHtml += `<option value="${k}">${k} (${config[k].email})</option>`;
                 savedHtml += `
                     <div class="acc-card flex items-center justify-between bg-gray-50 hover:bg-gray-100 p-2 rounded-lg border border-gray-200 cursor-pointer transition-colors" data-key="${k}" data-email="${config[k].email || ''}" data-pwd="${config[k].password || ''}">
                         <div class="truncate pr-2">
-                            <span class="font-bold text-gray-800">${k}</span>
+                            <div class="flex items-center gap-1.5">
+                                <span class="font-bold text-gray-800">${k}</span>
+                                ${sessionPill}
+                            </div>
                             <div class="text-[11px] text-gray-500 truncate">${config[k].email}</div>
                         </div>
                         <button class="delete-acc-btn bg-red-50 hover:bg-red-100 text-red-600 px-2.5 py-1 rounded text-[10px] font-bold border border-red-200 transition-colors shrink-0 flex items-center gap-1" data-key="${k}">
@@ -785,6 +813,9 @@ onValue(ref(db, 'config'), (snap) => {
                 `;
             }
         });
+        connectedAccountsCount = activeAccCount;
+        renderTeamsStatusBadge(latestLoginStatus);
+
         if (optionsHtml === '') {
             optionsHtml = '<option value="teams_creds">Default Account</option>';
             savedHtml = '<div class="text-gray-400 italic">No saved accounts found.</div>';

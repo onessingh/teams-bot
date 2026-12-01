@@ -5,6 +5,15 @@ const path = require('path');
 
 function sleep(ms) { return new Promise(resolve => setTimeout(resolve, ms)); }
 
+async function waitVisible(locator, timeoutMs = 4000) {
+  try {
+    await locator.first().waitFor({ state: 'visible', timeout: timeoutMs });
+    return true;
+  } catch (_) {
+    return false;
+  }
+}
+
 function runFfmpeg(args) {
   return new Promise((resolve, reject) => {
     const proc = spawn('ffmpeg', args, { stdio: ['ignore', 'pipe', 'pipe'] });
@@ -280,10 +289,24 @@ async function recordClass(url, outputPath, cookies, options = {}) {
       ]
     });
 
-    const context = await browser.newContext({
+    let parsedStorageState = undefined;
+    if (options.storageState) {
+      try {
+        parsedStorageState = typeof options.storageState === 'string'
+          ? JSON.parse(options.storageState)
+          : options.storageState;
+      } catch (_) {}
+    }
+
+    const contextOptions = {
       viewport: null,
       acceptDownloads: true
-    });
+    };
+    if (parsedStorageState && typeof parsedStorageState === 'object') {
+      contextOptions.storageState = parsedStorageState;
+    }
+
+    const context = await browser.newContext(contextOptions);
 
     if (Array.isArray(cookies) && cookies.length) {
       await context.addCookies(cookies);
@@ -301,60 +324,115 @@ async function recordClass(url, outputPath, cookies, options = {}) {
     await page.goto(url, { waitUntil: 'domcontentloaded', timeout: 90000 });
     await page.waitForTimeout(8000);
 
-    if (/login|signin|authorize/i.test(page.url())) {
+    if (/login|signin|authorize|mysignins/i.test(page.url())) {
       console.log('[DEBUG] Hit login page during recording. Attempting to bypass SSO or re-enter credentials...');
-      try {
-        const bodyText = await page.locator('body').innerText();
-        console.log('[DEBUG] Screen text:', bodyText.substring(0, 300).replace(/\n/g, ' '));
-        
-        // Handle Email if asked
-        const emailInput = page.locator('input[type="email"], input[name="loginfmt"]');
-        if (options.creds && options.creds.email && await emailInput.isVisible({ timeout: 2000 })) {
+      let passwordAttempted = false;
+      let passwordRejectedMsg = '';
+
+      for (let step = 0; step < 8; step++) {
+        const currentUrl = page.url();
+        if (!/login|signin|authorize|mysignins/i.test(currentUrl)) {
+          console.log('[DEBUG] Redirected out of login page successfully:', currentUrl);
+          break;
+        }
+
+        const bodyText = await page.locator('body').innerText().catch(() => '');
+        const bodyLower = bodyText.toLowerCase();
+        console.log(`[DEBUG] Login step ${step + 1} screen text:`, bodyText.substring(0, 220).replace(/\n/g, ' '));
+
+        // 0. Check if Microsoft explicitly rejected the password or account
+        const pwdErrLoc = page.locator('#passwordError, #usernameError, [data-bind*="passwordError"]');
+        if (await waitVisible(pwdErrLoc, 500)) {
+          passwordRejectedMsg = (await pwdErrLoc.first().innerText().catch(() => '')).trim();
+          if (passwordRejectedMsg) {
+            console.log('[DEBUG] Microsoft error banner detected:', passwordRejectedMsg);
+            break;
+          }
+        }
+        if (bodyLower.includes('your account or password is incorrect') || bodyLower.includes('account has been locked')) {
+          passwordRejectedMsg = 'Microsoft rejected the saved email/password.';
+          break;
+        }
+
+        // 1. Handle "Pick an account"
+        const emailLower = (options.creds?.email || '').toLowerCase();
+        const specificTile = emailLower ? page.locator(`.table[role="button"]:has-text("${options.creds.email}"), [data-test-id*="${options.creds.email}" i]`).first() : null;
+        const genericTile = page.locator('.tile-container .table[role="button"], .tile-container, .table[role="button"]').first();
+        if (bodyLower.includes('pick an account') && ((specificTile && await waitVisible(specificTile, 1500)) || await waitVisible(genericTile, 1500))) {
+          const targetTile = (specificTile && await specificTile.count().catch(() => 0) > 0) ? specificTile : genericTile;
+          console.log('[DEBUG] Found account tile, clicking...');
+          await targetTile.click({ force: true });
+          await page.waitForTimeout(2500);
+          continue;
+        }
+
+        // 2. Handle Email if asked
+        const emailInput = page.locator('input[type="email"], input[name="loginfmt"], #i0116').first();
+        if (options.creds && options.creds.email && await waitVisible(emailInput, 2000)) {
           console.log('[DEBUG] Email requested, filling...');
           await emailInput.fill(options.creds.email);
-          await page.locator('input[type="submit"], button[type="submit"], #idSIButton9').first().click();
-          await page.waitForNavigation({ timeout: 15000 }).catch(() => {});
+          await page.locator('input[type="submit"], button[type="submit"], #idSIButton9, button:has-text("Next")').first().click({ force: true });
+          await page.waitForTimeout(2500);
+          continue;
         }
 
-        // Handle "Pick an account"
-        const accountTile = page.locator('.tile-container, .table').first();
-        if (await accountTile.isVisible({ timeout: 3000 })) {
-          console.log('[DEBUG] Found account tile, clicking...');
-          await accountTile.click();
-          await page.waitForNavigation({ timeout: 15000 }).catch(() => {});
+        // 3. Handle "Use your password" bypass button if Microsoft prefers passkey/app/code
+        const bypassBtn = page.locator('#idA_PWD_SwitchToPassword, #idA_PWD_SwitchToCredPicker, button:has-text("Use your password"), a:has-text("Use your password"), span:has-text("Use your password")').first();
+        if (await waitVisible(bypassBtn, 1500)) {
+          console.log('[DEBUG] Found "Use your password" bypass button, clicking...');
+          await bypassBtn.click({ force: true });
+          await page.waitForTimeout(2500);
+          continue;
         }
 
-        // Handle password if asked again
-        const passInput = page.locator('input[type="password"]');
-        if (options.creds && options.creds.password && await passInput.isVisible({ timeout: 5000 })) {
-          console.log('[DEBUG] Password requested again, filling...');
+        // 4. Handle Password input (wait properly up to 5s for SPA animation)
+        const passInput = page.locator('#passwordEntry, input[type="password"], input[name="passwd"], #i0118').first();
+        if (options.creds && options.creds.password && await waitVisible(passInput, 5000)) {
+          if (passwordAttempted) {
+            console.log('[DEBUG] Still on password field after submitting once — waiting briefly for redirect or error...');
+            await page.waitForTimeout(3000);
+            continue;
+          }
+          console.log('[DEBUG] Password requested, filling...');
+          await passInput.focus();
           await passInput.fill(options.creds.password);
-          await page.locator('input[type="submit"], button[type="submit"], #idSIButton9').first().click();
-          await page.waitForNavigation({ timeout: 15000 }).catch(() => {});
+          passwordAttempted = true;
+          await page.waitForTimeout(400);
+          const submitBtn = page.locator('input[type="submit"], button[type="submit"], #idSIButton9, button:has-text("Sign in")').first();
+          if (await waitVisible(submitBtn, 2000)) {
+            await submitBtn.click({ force: true });
+          } else {
+            await passInput.press('Enter');
+          }
+          await page.waitForTimeout(3500);
+          continue;
         }
 
-        // Handle "Stay signed in?"
-        const kmsiYes = page.locator('input[id="idSIButton9"], input[value="Yes"]');
-        if (await kmsiYes.isVisible({ timeout: 5000 })) {
+        // 5. Handle "Stay signed in?"
+        const kmsiYes = page.locator('#idSIButton9, input[value="Yes"], button:has-text("Yes")').first();
+        if ((bodyLower.includes('stay signed in') || await waitVisible(page.locator('#KmsiDescription'), 500)) && await waitVisible(kmsiYes, 3000)) {
           console.log('[DEBUG] Clicking Yes on Stay Signed In...');
-          await kmsiYes.click();
-          await page.waitForNavigation({ timeout: 15000 }).catch(() => {});
+          await kmsiYes.click({ force: true });
+          await page.waitForTimeout(3500);
+          continue;
         }
 
-        // Handle "Let's keep your account secure" (MFA Setup) skip button
-        const skipBtn = page.locator('#btnAskLater, a:has-text("Skip"), a:has-text("Cancel")').first();
-        if (await skipBtn.isVisible({ timeout: 3000 })) {
-          console.log('[DEBUG] Found Skip/Cancel button for MFA setup, clicking...');
-          await skipBtn.click();
-          await page.waitForNavigation({ timeout: 15000 }).catch(() => {});
+        // 6. Handle "Let's keep your account secure" / mysignins MFA Setup skip
+        const skipBtn = page.locator('#btnAskLater, a:has-text("Ask later"), button:has-text("Ask later"), a:has-text("Skip"), button:has-text("Skip"), a:has-text("Cancel")').first();
+        if (await waitVisible(skipBtn, 2000)) {
+          console.log('[DEBUG] Found Skip/Ask later button for security setup, clicking...');
+          await skipBtn.click({ force: true });
+          await page.waitForTimeout(3500);
+          continue;
         }
-      } catch (e) {
-        console.log('[DEBUG] SSO bypass attempts finished or skipped.', e.message);
+
+        // Wait a little in case redirect is in progress
+        await page.waitForTimeout(2500);
       }
-      
-      await page.waitForTimeout(5000);
-      
-      if (/login|signin|authorize/i.test(page.url())) {
+
+      await page.waitForTimeout(3000);
+
+      if (/login|signin|authorize|mysignins/i.test(page.url())) {
         console.log('[DEBUG] Still stuck on login page. Capturing visual debugger screenshot...');
         if (options.onAuthError) {
           try {
@@ -365,23 +443,43 @@ async function recordClass(url, outputPath, cookies, options = {}) {
             console.log('[DEBUG] Failed to take screenshot', scrErr);
           }
         }
-        let reason = "Unknown login prompt";
-        try {
-            const finalBody = await page.locator('body').innerText();
-            const cleanText = finalBody.replace(/\s+/g, ' ').trim();
-            if (cleanText.includes("Let's keep your account secure") || cleanText.includes("more information required")) {
-                reason = "Microsoft is demanding MFA/Security Info Setup (Verify phone/app in incognito).";
-            } else if (cleanText.includes("Enter password")) {
-                reason = "Password rejected or expired.";
-            } else if (cleanText.includes("Approve sign in")) {
-                reason = "Stuck waiting for Microsoft Authenticator app approval.";
-            } else {
-                reason = cleanText.substring(0, 100) + "...";
-            }
-        } catch(e) {}
+        let reason = passwordRejectedMsg || "Unknown login prompt";
+        if (!passwordRejectedMsg) {
+          try {
+              const finalBody = await page.locator('body').innerText();
+              const cleanText = finalBody.replace(/\s+/g, ' ').trim();
+              if (cleanText.includes("Let's keep your account secure") || cleanText.includes("more information required")) {
+                  reason = "Microsoft is demanding MFA/Security Info Setup (Verify phone/app in incognito).";
+              } else if (cleanText.includes("Enter password")) {
+                  reason = passwordAttempted ? "Password rejected or expired." : "Could not submit saved password on login page.";
+              } else if (cleanText.includes("Approve sign in")) {
+                  reason = "Stuck waiting for Microsoft Authenticator app approval.";
+              } else {
+                  reason = cleanText.substring(0, 120) + "...";
+              }
+          } catch(e) {}
+        }
         
         throw new Error(`Teams Login Blocked: ${reason} (Re-login from the dashboard)`);
       }
+
+      // Login/SSO succeeded! Save refreshed cookies & storageState back to Firebase so next run doesn't re-prompt
+      if (options.onSessionRefreshed) {
+        try {
+          const freshCookies = await context.cookies();
+          const freshStorage = await context.storageState();
+          await options.onSessionRefreshed({ cookies: freshCookies, storageState: freshStorage });
+        } catch (saveErr) {
+          console.log('[DEBUG] Note: Failed to persist refreshed session:', saveErr.message);
+        }
+      }
+    } else if (options.onSessionRefreshed) {
+      // Even when warm-up + SharePoint SSO redirected silently without login prompt, persist fresh SharePoint cookies
+      try {
+        const freshCookies = await context.cookies();
+        const freshStorage = await context.storageState();
+        await options.onSessionRefreshed({ cookies: freshCookies, storageState: freshStorage });
+      } catch (_) {}
     }
 
     await page.bringToFront();

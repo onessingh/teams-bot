@@ -256,7 +256,12 @@ async function performInlineLogin(page, creds) {
     try {
       await targetPage.waitForTimeout(2000);
       const stayBtn = targetPage.locator('#idSIButton9, input[value="Yes"], button:has-text("Yes")').first();
-      if (await stayBtn.isVisible({ timeout: 4000 })) {
+      let stayVisible = false;
+      try {
+        await stayBtn.waitFor({ state: 'visible', timeout: 4000 });
+        stayVisible = true;
+      } catch (_) {}
+      if (stayVisible) {
         console.log('[DEBUG] Clicking "Yes" on Stay signed in prompt...');
         await stayBtn.click({ force: true });
         await targetPage.waitForTimeout(3000);
